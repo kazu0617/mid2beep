@@ -1,16 +1,7 @@
 #!/bin/bash
 
-containsElement () {
-  local e
-  for e in "${@:2}"; do [[ "$e" == "$1" ]] && return 0; done
-  return 1
-}
-compute () {
-  LANG=POSIX
-  LC_NUMERIC=POSIX
-  printf '%.2f' $(bc -l <<< "$1")
-}
-#IFS=$'\n'
+# mid2beep -- play a midi track on the PC speaker/buzzer via `beep`.
+# Pipeline: midi2abc -midigram -> awk (poly-mode logic) -> beep arg builder.
 
 displayinfos=NO
 quiet=NO
@@ -19,18 +10,30 @@ userspeed=1
 showbeep=YES
 showprogress=YES
 midifile=""
+polymode=smart
+arpslice=30
+excludedrums=NO
 
-usage=" $(basename "$0") [-b] [-c=n] [-h] [-i] [-p] [-q] [-s=n] -m=file\n
+usage=" $(basename "$0") [-b] [-c=n|all] [-h] [-i] [-p] [-q] [-s=n] \
+[--poly-mode=MODE] [--arp-slice-ms=N] [--exclude-drums] -m=file\n
 Program to play a midi track on the PC speaker/buzzer\n
  where:\n
 	\t\t-b Do not display beep command\n
-	\t\t-c Choose the MIDI channel you want to play (default : 1)\n
+	\t\t-c Choose the MIDI channel to play, or 'all' to mix every channel (default : 1)\n
 	\t\t-h Display this help\n
 	\t\t-i Display infos about the MIDI file (useful for finding channels)\n
 	\t\t-m MIDI file to play (mandatory)\n
 	\t\t-p Do not display progress info\n
 	\t\t-q Doesn't play a sound\n
-	\t\t-s Modify the speed of playback (not limited to int)"
+	\t\t-s Modify the speed of playback (not limited to int)\n
+	\t\t--poly-mode=MODE  How to collapse simultaneous notes:\n
+	\t\t                  single  : original behavior (first note that starts at a tick)\n
+	\t\t                  highest : keep only the highest active note\n
+	\t\t                  nearest : keep the active note closest to the previous one\n
+	\t\t                  arp     : cycle through active notes as a fast arpeggio\n
+	\t\t                  smart   : nearest for short slices, weighted arp for long ones (default)\n
+	\t\t--arp-slice-ms=N  Slice length in ms used by arp/smart modes (default : 30)\n
+	\t\t--exclude-drums   Drop channel 10 (General MIDI drum channel)"
 
 for i in "$@"
 do
@@ -45,6 +48,18 @@ do
 		;;
 		-c=*|--channel=*)
 		channel="${i#*=}"
+		shift
+		;;
+		--poly-mode=*)
+		polymode="${i#*=}"
+		shift
+		;;
+		--arp-slice-ms=*)
+		arpslice="${i#*=}"
+		shift
+		;;
+		--exclude-drums)
+		excludedrums=YES
 		shift
 		;;
 		-q|--quiet)
@@ -64,7 +79,7 @@ do
 		shift
 		;;
 		-h|--help)
-		echo -e $usage
+		echo -e "$usage"
 		exit
 		;;
 		*)
@@ -74,81 +89,263 @@ do
 done
 
 if [[ $midifile == "" ]]; then
-	echo -e $usage
+	echo -e "$usage"
 	exit
 fi
 
+case "$polymode" in
+	single|highest|nearest|arp|smart) ;;
+	*)
+		echo "Unknown --poly-mode: $polymode (expected: single, highest, nearest, arp, smart)" >&2
+		exit 2
+		;;
+esac
 
-command=""
-factor=1
-tracks=()
+ticks=$(od -An -j 12 -N 2 --endian=big -vd "$midifile" | xargs)
+bpm=$(midi2abc "$midifile" -sum 2>/dev/null | grep -m1 Tempo | awk '{print $2}')
+if [[ -z "$bpm" ]]; then bpm=120; fi
+factor=$(LANG=POSIX LC_NUMERIC=POSIX printf '%.6f' "$(bc -l <<< "60000/($bpm*$ticks)")")
 
-{
-	IFS=$'\n'
-	tab=( $(midi2abc $midifile -midigram) )
+awk_output=$(midi2abc "$midifile" -midigram | \
+	awk -v poly_mode="$polymode" \
+	    -v channel_filter="$channel" \
+	    -v exclude_drums="$excludedrums" \
+	    -v factor="$factor" \
+	    -v userspeed="$userspeed" \
+	    -v arp_slice_ms="$arpslice" \
+	    -v show_infos="$displayinfos" \
+	    -v show_progress="$showprogress" \
+	    -v ticks="$ticks" \
+	    -v bpm="$bpm" '
+BEGIN {
+	exclude_drums = tolower(exclude_drums)
+	show_infos    = tolower(show_infos)
+	show_progress = tolower(show_progress)
+	ne = 0
+	total_notes = 0
+	pending_delay_ms = 0
+	last_end_tick = -1
+	prev_emit_note = 60
+	active_count = 0
+	single_last_start = -1
+	single_last_end = 0
+	single_emitted = 0
+	notes_emitted = 0
 }
 
-{
-	IFS=$''
-	infos=( $(midi2abc $midifile -sum) )
-}
+NF == 6 && $1 ~ /^[0-9]+$/ {
+	start = $1 + 0; end = $2 + 0; trk = $3 + 0; ch = $4 + 0; n = $5 + 0
+	if (channel_filter != "all" && ch != channel_filter + 0) next
+	if (exclude_drums == "yes" && ch == 10) next
+	channels_seen[ch] = 1
+	total_notes++
 
-
-ticks=`od -An -j 12 -N 2 --endian=big -vd $midifile | xargs`
-bpm=`echo "${infos[@]}" | grep Tempo | awk '{print $2}'`
-factor=`compute "60000/($bpm*$ticks)"`
-
-
-lastend=10000000
-lastfirst=10000000
-
-for (( i=0; i<=${#tab[@]}; i++ ))
-do
-	if [[ $showprogress == YES ]]; then
-		echo -ne " Done $i notes on ${#tab[@]}      \r"
-	fi
-	{
-	IFS=' '
-	arr=( ${tab[$i]} )
+	if (poly_mode == "single") {
+		if (start != single_last_start) {
+			if (single_emitted) {
+				delay_ms = (start - single_last_end) * factor * userspeed
+				if (delay_ms > 0.005) printf("D %.2f\n", delay_ms)
+			}
+			duration_ms = (end - start) * factor * userspeed
+			freq = 440 * exp((n - 69) / 12 * log(2))
+			printf("N %.2f %.2f\n", freq, duration_ms)
+			single_last_end = end
+			single_emitted = 1
+			notes_emitted++
+			progress_tick()
+		}
+		single_last_start = start
+		next
 	}
-	first=${arr[0]}
-	track=${arr[3]}
-	if [[ $displayinfos == YES ]]; then
-		containsElement "$track" "${tracks[@]}"
-		if [[ $? -eq 1 ]]; then
-			tracks+=(${track})
-		fi
-	fi
-	if [ "$track" = "$channel" ] && [ $lastfirst -ne $first ]; then
-		second=${arr[1]}
-		midinote=${arr[4]}
-		delay=`compute "$userspeed*$factor*($first-$lastend)"`
-		note=`compute "440*e((($midinote-69)/12)*l(2))"`
-		time=`compute "$userspeed*$factor*($second-$first)"`
-		if (( $(bc <<< "$delay > 0") )); then
-			command="$command -D $delay"
-		fi
-		command="$command -n -f $note -l $time"
-		lastend=$second
-		lastfirst=$first
-	fi
-done
 
-if [[ $displayinfos == YES ]]; then
-	output="Length ${#tab[@]} ; Ticks $ticks ; BPM $bpm ; Speed factor $factor ; NbChannels ${#tracks[@]} :"
+	events[ne++] = sprintf("%d 1 %d %d", start, n, end)
+	events[ne++] = sprintf("%d 0 %d 0", end, n)
+}
 
-	for (( i=0; i<=${#tracks[@]}; i++ ))
-	do
-		output="$output ${tracks[$i]}"
-	done
+END {
+	if (show_infos == "yes") {
+		chstr = ""
+		nc = 0
+		for (c in channels_seen) { chstr = chstr " " c; nc++ }
+		printf("INFOS Length %d ; Ticks %s ; BPM %s ; Speed factor %s ; NbChannels %d :%s\n", \
+			total_notes, ticks, bpm, factor, nc, chstr)
+	}
 
-	echo "$output"
+	if (poly_mode != "single") {
+		sort_events(events, ne)
+		prev_tick = -1
+		for (i = 0; i < ne; i++) {
+			split(events[i], e, " ")
+			tick = e[1] + 0; type = e[2] + 0; note = e[3] + 0
+			if (prev_tick >= 0 && tick > prev_tick && active_count > 0) {
+				emit_slice(prev_tick, tick)
+			}
+			if (type == 1) {
+				if (!(note in active)) { active[note] = 1; active_count++ }
+			} else {
+				if (note in active) { delete active[note]; active_count-- }
+			}
+			prev_tick = tick
+		}
+	}
+
+	if (show_progress == "yes" && notes_emitted > 0) {
+		printf(" Done %d notes        \n", notes_emitted) > "/dev/stderr"
+	}
+}
+
+function progress_tick() {
+	if (show_progress == "yes" && notes_emitted % 50 == 0) {
+		printf(" Done %d notes\r", notes_emitted) > "/dev/stderr"
+	}
+}
+
+function sort_events(arr, n,    i, j, key, k1, k2, kv, jv) {
+	for (i = 1; i < n; i++) {
+		key = arr[i]
+		split(key, k1, " ")
+		kv = k1[1] * 10 + k1[2]
+		j = i - 1
+		while (j >= 0) {
+			split(arr[j], k2, " ")
+			jv = k2[1] * 10 + k2[2]
+			if (jv <= kv) break
+			arr[j+1] = arr[j]
+			j--
+		}
+		arr[j+1] = key
+	}
+}
+
+function insertion_sort_int(arr, n,    i, j, key) {
+	for (i = 1; i < n; i++) {
+		key = arr[i]
+		j = i - 1
+		while (j >= 0 && arr[j] > key) {
+			arr[j+1] = arr[j]
+			j--
+		}
+		arr[j+1] = key
+	}
+}
+
+function emit_slice(t_start, t_end,    duration_ms, delay_ms, n_active, sorted_notes, k) {
+	duration_ms = (t_end - t_start) * factor * userspeed
+	if (duration_ms < 0.01) return
+
+	if (last_end_tick < 0) {
+		delay_ms = 0
+	} else {
+		delay_ms = (t_start - last_end_tick) * factor * userspeed
+		if (delay_ms < 0) delay_ms = 0
+	}
+	pending_delay_ms = delay_ms
+
+	n_active = 0
+	delete sorted_notes
+	for (k in active) sorted_notes[n_active++] = k + 0
+	if (n_active == 0) return
+	insertion_sort_int(sorted_notes, n_active)
+
+	if (poly_mode == "highest") {
+		emit_note(sorted_notes[n_active-1], duration_ms)
+	} else if (poly_mode == "nearest") {
+		emit_note(pick_nearest(sorted_notes, n_active), duration_ms)
+	} else if (poly_mode == "arp") {
+		emit_arp(sorted_notes, n_active, duration_ms, 0)
+	} else if (poly_mode == "smart") {
+		if (n_active == 1 || duration_ms < 60) {
+			emit_note(pick_nearest(sorted_notes, n_active), duration_ms)
+		} else {
+			emit_arp(sorted_notes, n_active, duration_ms, 1)
+		}
+	}
+
+	last_end_tick = t_end
+}
+
+function emit_note(midinote, duration_ms,    freq) {
+	freq = 440 * exp((midinote - 69) / 12 * log(2))
+	if (pending_delay_ms > 0.005) {
+		printf("D %.2f\n", pending_delay_ms)
+	}
+	pending_delay_ms = 0
+	printf("N %.2f %.2f\n", freq, duration_ms)
+	prev_emit_note = midinote
+	notes_emitted++
+	progress_tick()
+}
+
+function pick_nearest(notes, n,    i, best, best_dist, d) {
+	best = notes[0]
+	best_dist = notes[0] - prev_emit_note; if (best_dist < 0) best_dist = -best_dist
+	for (i = 1; i < n; i++) {
+		d = notes[i] - prev_emit_note; if (d < 0) d = -d
+		if (d < best_dist) { best_dist = d; best = notes[i] }
+	}
+	return best
+}
+
+function emit_arp(notes, n, duration_ms, smart_priority,    slices, slice_dur, i, idx, pat, pattern_len) {
+	if (arp_slice_ms + 0 <= 0) arp_slice_ms = 30
+	slices = int(duration_ms / arp_slice_ms)
+	if (slices < 1) slices = 1
+	slice_dur = duration_ms / slices
+
+	if (smart_priority == 1) {
+		if (n == 1) {
+			pat[0] = 0; pattern_len = 1
+		} else if (n == 2) {
+			pat[0] = n-1; pat[1] = 0; pattern_len = 2
+		} else {
+			pat[0] = n-1
+			pat[1] = int(n/2)
+			pat[2] = n-1
+			pat[3] = 0
+			pattern_len = 4
+		}
+	} else {
+		for (i = 0; i < n; i++) pat[i] = i
+		pattern_len = n
+	}
+
+	for (i = 0; i < slices; i++) {
+		idx = pat[i % pattern_len]
+		emit_note(notes[idx], slice_dur)
+	}
+}
+')
+
+infos_line=""
+beep_cmd=""
+while IFS= read -r line; do
+	case "$line" in
+		"INFOS "*)
+			infos_line="${line#INFOS }"
+			;;
+		"D "*)
+			beep_cmd="$beep_cmd -D ${line#D }"
+			;;
+		"N "*)
+			rest="${line#N }"
+			f="${rest%% *}"
+			l="${rest#* }"
+			beep_cmd="$beep_cmd -n -f $f -l $l"
+			;;
+	esac
+done <<< "$awk_output"
+
+if [[ $displayinfos == YES && -n "$infos_line" ]]; then
+	echo "$infos_line"
 fi
+
+beep_cmd="${beep_cmd# }"
+beep_cmd="${beep_cmd#-n }"
 
 if [[ $showbeep == YES ]]; then
-	echo "beep `echo $command | cut -b1-`"
+	echo "beep $beep_cmd"
 fi
 
-if [[ $quiet == NO ]]; then
-	echo $command | cut -b1- | xargs beep 
+if [[ $quiet == NO && -n "$beep_cmd" ]]; then
+	echo "$beep_cmd" | xargs beep
 fi
